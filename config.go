@@ -153,12 +153,29 @@ type Config struct {
 	// TEMPORARY: Will likely be removed in the future.
 	DisableARI bool
 
+	// SubjectToSANs maps a primary subject name to additional SANs
+	// that should be included in the same certificate. When managing
+	// a subject that has an entry in this map, the CSR will include
+	// both the subject itself and all extra SANs, producing a single
+	// multi-SAN certificate instead of separate per-name certificates.
+	SubjectToSANs map[string][]string
+
 	// Set a logger to enable logging. If not set,
 	// a default logger will be created.
 	Logger *zap.Logger
 
 	// required pointer to the in-memory cert cache
 	certCache *Cache
+}
+
+func (cfg *Config) allSANsForSubject(name string) []string {
+	sans := []string{name}
+	if cfg.SubjectToSANs != nil {
+		if extra, ok := cfg.SubjectToSANs[name]; ok {
+			sans = append(sans, extra...)
+		}
+	}
+	return sans
 }
 
 // NewDefault makes a valid config based on the package
@@ -373,8 +390,21 @@ func (cfg *Config) manageAll(ctx context.Context, domainNames []string, async bo
 		cfg.OnDemand.hostAllowlist = make(map[string]struct{})
 	}
 
+	extraSANs := make(map[string]struct{})
+	if cfg.SubjectToSANs != nil {
+		for _, sans := range cfg.SubjectToSANs {
+			for _, san := range sans {
+				extraSANs[normalizedName(san)] = struct{}{}
+			}
+		}
+	}
+
 	for _, domainName := range domainNames {
 		domainName = normalizedName(domainName)
+
+		if _, isExtra := extraSANs[domainName]; isExtra {
+			continue
+		}
 
 		// if on-demand is configured, defer obtain and renew operations
 		if cfg.OnDemand != nil {
@@ -637,7 +667,9 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 			}
 		}
 
-		csr, err := cfg.generateCSR(privKey, []string{name}, false)
+		allSANs := cfg.allSANsForSubject(name)
+
+		csr, err := cfg.generateCSR(privKey, allSANs, false)
 		if err != nil {
 			return err
 		}
@@ -653,7 +685,7 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 				zap.String("issuer", issuer.IssuerKey()))
 
 			if prechecker, ok := issuer.(PreChecker); ok {
-				err = prechecker.PreCheck(ctx, []string{name}, interactive)
+				err = prechecker.PreCheck(ctx, allSANs, interactive)
 				if err != nil {
 					continue
 				}
@@ -665,7 +697,7 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 			// and inefficiency for clients. CommonName has been deprecated for 25+ years.
 			useCSR := csr
 			if issuer.IssuerKey() == zerosslIssuerKey {
-				useCSR, err = cfg.generateCSR(privKey, []string{name}, true)
+				useCSR, err = cfg.generateCSR(privKey, allSANs, true)
 				if err != nil {
 					return err
 				}
@@ -708,7 +740,7 @@ func (cfg *Config) obtainCert(ctx context.Context, name string, interactive bool
 			log.Error("unable to encode certificate metadata", zap.Error(err))
 		}
 		certRes := CertificateResource{
-			SANs:           namesFromCSR(csr),
+			SANs:           []string{name},
 			CertificatePEM: issuedCert.Certificate,
 			PrivateKeyPEM:  privKeyPEM,
 			IssuerData:     metaJSON,
@@ -917,7 +949,9 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, interactiv
 			}
 		}
 
-		csr, err := cfg.generateCSR(privateKey, []string{name}, false)
+		allSANs := cfg.allSANsForSubject(name)
+
+		csr, err := cfg.generateCSR(privateKey, allSANs, false)
 		if err != nil {
 			return err
 		}
@@ -933,7 +967,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, interactiv
 			// and inefficiency for clients. CommonName has been deprecated for 25+ years.
 			useCSR := csr
 			if issuer.IssuerKey() == "zerossl" {
-				useCSR, err = cfg.generateCSR(privateKey, []string{name}, true)
+				useCSR, err = cfg.generateCSR(privateKey, allSANs, true)
 				if err != nil {
 					return err
 				}
@@ -941,7 +975,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, interactiv
 
 			issuerKeys = append(issuerKeys, issuer.IssuerKey())
 			if prechecker, ok := issuer.(PreChecker); ok {
-				err = prechecker.PreCheck(ctx, []string{name}, interactive)
+				err = prechecker.PreCheck(ctx, allSANs, interactive)
 				if err != nil {
 					continue
 				}
@@ -999,7 +1033,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, interactiv
 			log.Error("unable to encode certificate metadata", zap.Error(err))
 		}
 		newCertRes := CertificateResource{
-			SANs:           namesFromCSR(csr),
+			SANs:           []string{name},
 			CertificatePEM: issuedCert.Certificate,
 			PrivateKeyPEM:  certRes.PrivateKeyPEM,
 			IssuerData:     metaJSON,
