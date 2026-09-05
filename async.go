@@ -64,6 +64,12 @@ func (jm *jobManager) worker() {
 		// counter drifts upward and eventually no new workers ever spawn.
 		jm.mu.Lock()
 		jm.activeWorkers--
+		// A panic, or Submit racing with the queue-empty return, can leave
+		// work behind. Hand it to a replacement before releasing the lock.
+		if len(jm.queue) > 0 && jm.activeWorkers < jm.maxConcurrentJobs {
+			jm.activeWorkers++
+			go jm.worker()
+		}
 		jm.mu.Unlock()
 	}()
 
