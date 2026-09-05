@@ -58,6 +58,10 @@ type Certificate struct {
 	// Whether this certificate is under our management.
 	managed bool
 
+	// The subject used to load this managed certificate's resources. It is
+	// independent of the SAN order chosen by the issuer.
+	managedName string
+
 	// The unique string identifying the issuer of this certificate.
 	issuerKey string
 
@@ -74,10 +78,21 @@ func (cert Certificate) Empty() bool {
 // Hash returns a checksum of the certificate chain's DER-encoded bytes.
 func (cert Certificate) Hash() string { return cert.hash }
 
+func (cert Certificate) managedSubject() string {
+	if cert.managedName != "" {
+		return cert.managedName
+	}
+	if len(cert.Names) > 0 {
+		return cert.Names[0]
+	}
+	return ""
+}
+
 // NeedsRenewal returns true if the certificate is expiring
 // soon (according to ARI and/or cfg) or has expired.
 func (cert Certificate) NeedsRenewal(cfg *Config) bool {
-	return cfg.certNeedsRenewal(cert.Leaf, cert.ari, true)
+	return cfg.certNeedsRenewal(cert.Leaf, cert.ari, true) ||
+		cert.managed && !cfg.certificateCoversSubject(cert.Leaf, cert.managedSubject())
 }
 
 // certNeedsRenewal consults ACME Renewal Info (ARI) and certificate expiration to determine
@@ -275,6 +290,7 @@ func (cfg *Config) loadManagedCertificate(ctx context.Context, domain string) (C
 		return cert, err
 	}
 	cert.managed = true
+	cert.managedName = normalizedName(domain)
 	cert.issuerKey = certRes.issuerKey
 	if ari, err := certRes.getARI(); err == nil && ari != nil {
 		cert.ari = *ari
@@ -531,22 +547,22 @@ func fillCertFromLeaf(cert *Certificate, tlsCert tls.Certificate) error {
 // meantime, and it would be a good idea to simply load the cert
 // into our cache rather than repeating the renewal process again.
 func (cfg *Config) managedCertInStorageNeedsRenewal(ctx context.Context, cert Certificate) (bool, error) {
-	certRes, err := cfg.loadCertResourceAnyIssuer(ctx, cert.Names[0])
+	certRes, err := cfg.loadCertResourceAnyIssuer(ctx, cert.managedSubject())
 	if err != nil {
 		return false, err
 	}
-	_, _, needsRenew := cfg.managedCertNeedsRenewal(certRes, false)
+	_, _, needsRenew := cfg.managedCertNeedsRenewal(certRes, cert.managedSubject(), false)
 	return needsRenew, nil
 }
 
 // reloadManagedCertificate reloads the certificate corresponding to the name(s)
 // on oldCert into the cache, from storage. This also replaces the old certificate
 // with the new one, so that all configurations that used the old cert now point
-// to the new cert. It assumes that the new certificate for oldCert.Names[0] is
+// to the new cert. It assumes that the new certificate for oldCert's managed subject is
 // already in storage. It returns the newly-loaded certificate if successful.
 func (cfg *Config) reloadManagedCertificate(ctx context.Context, oldCert Certificate) (Certificate, error) {
 	cfg.Logger.Info("reloading managed certificate", zap.Strings("identifiers", oldCert.Names))
-	newCert, err := cfg.loadManagedCertificate(ctx, oldCert.Names[0])
+	newCert, err := cfg.loadManagedCertificate(ctx, oldCert.managedSubject())
 	if err != nil {
 		return Certificate{}, fmt.Errorf("loading managed certificate for %v from storage: %v", oldCert.Names, err)
 	}

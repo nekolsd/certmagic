@@ -169,13 +169,51 @@ type Config struct {
 }
 
 func (cfg *Config) allSANsForSubject(name string) []string {
+	name = normalizedName(name)
 	sans := []string{name}
-	if cfg.SubjectToSANs != nil {
-		if extra, ok := cfg.SubjectToSANs[name]; ok {
-			sans = append(sans, extra...)
+	seen := map[string]bool{name: true}
+	for subject, extra := range cfg.SubjectToSANs {
+		if normalizedName(subject) != name {
+			continue
+		}
+		for _, san := range extra {
+			san = normalizedName(san)
+			if !seen[san] {
+				seen[san] = true
+				sans = append(sans, san)
+			}
 		}
 	}
 	return sans
+}
+
+// certificateCoversSubject checks the requested identifiers, including any
+// additional SANs, before reusing a managed certificate from cache or storage.
+func (cfg *Config) certificateCoversSubject(leaf *x509.Certificate, name string) bool {
+	if leaf == nil {
+		return false
+	}
+	for _, san := range cfg.allSANsForSubject(name) {
+		asciiName, err := idna.ToASCII(san)
+		if err != nil {
+			return false
+		}
+		if strings.HasPrefix(asciiName, "*.") {
+			matched := false
+			for _, dnsName := range leaf.DNSNames {
+				if strings.EqualFold(dnsName, asciiName) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		} else if leaf.VerifyHostname(asciiName) != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // NewDefault makes a valid config based on the package
@@ -391,16 +429,33 @@ func (cfg *Config) manageAll(ctx context.Context, domainNames []string, async bo
 	}
 
 	extraSANs := make(map[string]struct{})
-	if cfg.SubjectToSANs != nil {
-		for _, sans := range cfg.SubjectToSANs {
-			for _, san := range sans {
-				extraSANs[normalizedName(san)] = struct{}{}
+	requestedSubjects := make(map[string]bool)
+	primarySubjects := make(map[string]bool)
+	for _, name := range domainNames {
+		requestedSubjects[normalizedName(name)] = true
+	}
+	for subject := range cfg.SubjectToSANs {
+		primarySubjects[normalizedName(subject)] = true
+	}
+	for subject := range cfg.SubjectToSANs {
+		subject = normalizedName(subject)
+		if !requestedSubjects[subject] {
+			continue
+		}
+		for _, san := range cfg.allSANsForSubject(subject) {
+			if !primarySubjects[san] {
+				extraSANs[san] = struct{}{}
 			}
 		}
 	}
 
+	seenSubjects := make(map[string]bool)
 	for _, domainName := range domainNames {
 		domainName = normalizedName(domainName)
+		if seenSubjects[domainName] {
+			continue
+		}
+		seenSubjects[domainName] = true
 
 		if _, isExtra := extraSANs[domainName]; isExtra {
 			continue
@@ -439,7 +494,7 @@ func (cfg *Config) manageOne(ctx context.Context, domainName string, async bool)
 	// if certificate is already being managed, nothing to do; maintenance will continue
 	certs := cfg.certCache.getAllMatchingCerts(domainName)
 	for _, cert := range certs {
-		if cert.managed {
+		if cert.managed && cfg.certificateCoversSubject(cert.Leaf, domainName) {
 			return nil
 		}
 	}
@@ -505,7 +560,7 @@ func (cfg *Config) manageOne(ctx context.Context, domainName string, async bool)
 		}
 
 		// otherwise, simply renew the certificate if needed
-		if cert.NeedsRenewal(cfg) {
+		if cert.NeedsRenewal(cfg) || !cfg.certificateCoversSubject(cert.Leaf, domainName) {
 			var err error
 			if async {
 				err = cfg.RenewCertAsync(ctx, domainName, false)
@@ -902,7 +957,7 @@ func (cfg *Config) renewCert(ctx context.Context, name string, force, interactiv
 		}
 
 		// check if renew is still needed - might have been renewed while waiting for lock
-		timeLeft, leaf, needsRenew := cfg.managedCertNeedsRenewal(certRes, false)
+		timeLeft, leaf, needsRenew := cfg.managedCertNeedsRenewal(certRes, name, false)
 		if !needsRenew {
 			if force {
 				log.Info("certificate does not need to be renewed, but renewal is being forced",
@@ -1366,7 +1421,7 @@ func (cfg *Config) lockKey(op, domainName string) string {
 // or if the process of decoding the cert and checking its expiration returned an error.
 // If there wasn't an error, the leaf cert is also returned, so it can be reused if
 // necessary, since we are parsing the PEM bundle anyway.
-func (cfg *Config) managedCertNeedsRenewal(certRes CertificateResource, emitLogs bool) (time.Duration, *x509.Certificate, bool) {
+func (cfg *Config) managedCertNeedsRenewal(certRes CertificateResource, name string, emitLogs bool) (time.Duration, *x509.Certificate, bool) {
 	certChain, err := parseCertsFromPEMBundle(certRes.CertificatePEM)
 	if err != nil || len(certChain) == 0 {
 		return 0, nil, true
@@ -1378,7 +1433,7 @@ func (cfg *Config) managedCertNeedsRenewal(certRes CertificateResource, emitLogs
 		}
 	}
 	remaining := time.Until(expiresAt(certChain[0]))
-	return remaining, certChain[0], cfg.certNeedsRenewal(certChain[0], ari, emitLogs)
+	return remaining, certChain[0], cfg.certNeedsRenewal(certChain[0], ari, emitLogs) || !cfg.certificateCoversSubject(certChain[0], name)
 }
 
 func (cfg *Config) emit(ctx context.Context, eventName string, data map[string]any) error {

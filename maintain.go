@@ -234,10 +234,8 @@ func (certCache *Cache) queueRenewalTask(ctx context.Context, oldCert Certificat
 		zap.Strings("identifiers", oldCert.Names),
 		zap.Duration("remaining", timeLeft))
 
-	// Get the name which we should use to renew this certificate;
-	// we only support managing certificates with one name per cert,
-	// so this should be easy.
-	renewName := oldCert.Names[0]
+	// Renew using the storage subject, independent of the certificate's SAN order.
+	renewName := oldCert.managedSubject()
 
 	// queue up this renewal job (is a no-op if already active or queued)
 	jm.Submit(cfg.Logger, "renew_"+renewName, func() error {
@@ -430,7 +428,7 @@ func (cfg *Config) storageHasNewerARI(ctx context.Context, cert Certificate) (bo
 // loadStoredACMECertificateMetadata loads the stored ACME certificate data
 // from the cert's sidecar JSON file.
 func (cfg *Config) loadStoredACMECertificateMetadata(ctx context.Context, cert Certificate) (acme.Certificate, error) {
-	metaBytes, err := cfg.Storage.Load(ctx, StorageKeys.SiteMeta(cert.issuerKey, cert.Names[0]))
+	metaBytes, err := cfg.Storage.Load(ctx, StorageKeys.SiteMeta(cert.issuerKey, cert.managedSubject()))
 	if err != nil {
 		return acme.Certificate{}, fmt.Errorf("loading cert metadata: %w", err)
 	}
@@ -598,14 +596,14 @@ func (cfg *Config) updateARI(ctx context.Context, cert Certificate, logger *zap.
 				return
 			}
 			certResBytes, err = json.MarshalIndent(CertificateResource{
-				SANs:       cert.Names,
+				SANs:       []string{cert.managedSubject()},
 				IssuerData: certDataBytes,
 			}, "", "\t")
 			if err != nil {
 				err = fmt.Errorf("got new ARI from %s, but could not re-encode certificate metadata: %v", iss.IssuerKey(), err)
 				return
 			}
-			if err = cfg.Storage.Store(ctx, StorageKeys.SiteMeta(cert.issuerKey, cert.Names[0]), certResBytes); err != nil {
+			if err = cfg.Storage.Store(ctx, StorageKeys.SiteMeta(cert.issuerKey, cert.managedSubject()), certResBytes); err != nil {
 				err = fmt.Errorf("got new ARI from %s, but could not store it with certificate metadata: %v", iss.IssuerKey(), err)
 				return
 			}
@@ -872,7 +870,7 @@ func (cfg *Config) forceRenew(ctx context.Context, logger *zap.Logger, cert Cert
 			zap.Time("expiration", expiresAt(cert.Leaf)))
 	}
 
-	renewName := cert.Names[0]
+	renewName := cert.managedSubject()
 
 	// if revoked for key compromise, we can't be sure whether the storage of
 	// the key is still safe; however, we KNOW the old key is not safe, and we
@@ -921,7 +919,7 @@ func (cfg *Config) forceRenew(ctx context.Context, logger *zap.Logger, cert Cert
 // moveCompromisedPrivateKey moves the private key for cert to a ".compromised" file
 // by copying the data to the new file, then deleting the old one.
 func (cfg *Config) moveCompromisedPrivateKey(ctx context.Context, cert Certificate, logger *zap.Logger) error {
-	privKeyStorageKey := StorageKeys.SitePrivateKey(cert.issuerKey, cert.Names[0])
+	privKeyStorageKey := StorageKeys.SitePrivateKey(cert.issuerKey, cert.managedSubject())
 
 	privKeyPEM, err := cfg.Storage.Load(ctx, privKeyStorageKey)
 	if err != nil {
