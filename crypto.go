@@ -178,7 +178,7 @@ func (cfg *Config) saveCertResource(ctx context.Context, issuer Issuer, cert Cer
 // set, the issuers after the first one holding a resource that does not need
 // renewal are not read. Callers pass the storage to load from: see
 // cachedStorage and groundTruthStorage.
-func (cfg *Config) loadCertResourceAnyIssuer(ctx context.Context, certNamesKey string, storage Storage) (CertificateResource, error) {	// we can save some extra decoding steps if there's only one issuer, since
+func (cfg *Config) loadCertResourceAnyIssuer(ctx context.Context, certNamesKey string, storage Storage) (CertificateResource, error) { // we can save some extra decoding steps if there's only one issuer, since
 	// we don't need to compare potentially multiple available resources to
 	// select the best one, when there's only one choice anyway
 	if len(cfg.Issuers) == 1 {
@@ -227,7 +227,7 @@ func (cfg *Config) loadCertResourceAnyIssuer(ctx context.Context, certNamesKey s
 					ari = *ariPtr
 				}
 			}
-			if !cfg.certNeedsRenewal(certs[0], ari, false) {
+			if !cfg.certNeedsRenewal(certs[0], ari, false) && cfg.certificateCoversSubject(certs[0], certNamesKey) {
 				break
 			}
 		}
@@ -290,7 +290,7 @@ func (cfg *Config) loadCertResource(ctx context.Context, issuer Issuer, certName
 	// certificate due for renewal is the one a peer most likely replaced; the
 	// Storage read refreshes the local copy, so this is paid once per renewal
 	if ls, ok := storage.(localCacheStorage); ok && ls.readLocal {
-		if _, _, stale := cfg.managedCertNeedsRenewal(certRes, false); stale {
+		if _, _, stale := cfg.managedCertNeedsRenewal(certRes, certNamesKey, false); stale {
 			if current, err := cfg.loadCertResource(ctx, issuer, certNamesKey, cfg.groundTruthStorage()); err == nil {
 				return current, nil
 			}

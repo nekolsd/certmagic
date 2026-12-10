@@ -597,7 +597,7 @@ func (cfg *Config) handshakeMaintenance(ctx context.Context, hello *tls.ClientHe
 			// Check if the certificate still exists on disk. If not, we need to obtain a new one.
 			// This can happen if the certificate was cleaned up by the storage cleaner, but still
 			// remains in the in-memory cache.
-			if !cfg.storageHasCertResourcesAnyIssuer(ctx, cert.Names[0]) {
+			if !cfg.storageHasCertResourcesAnyIssuer(ctx, cert.managedSubject()) {
 				logger.Debug("certificate not found on disk; obtaining new certificate")
 				return cfg.obtainOnDemandCertificate(ctx, hello)
 			}
